@@ -21,14 +21,8 @@ import com.example.learning_ble.data.IngaReceiveManager
 import com.example.learning_ble.data.PressurePacketParser
 import com.example.learning_ble.data.PressureResult
 import com.example.learning_ble.util.Resource
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.launch
-import java.util.LinkedList
 import java.util.UUID
 import javax.inject.Inject
 
@@ -40,24 +34,20 @@ class IngaBleReceiveManger @Inject constructor(
 
     private val TAG = "IngaBleRx"
 
-    private val DATA_SERVICE_UUID = "95291ddc-435e-40f0-9c63-1075cd7da982"
-    private val ECG_CHARACTERISTIC_UUID = "95291de0-435e-40f0-9c63-1075cd7da982"
-    private val PRESSURE_CHARACTERISTIC_UUID = "95291ddf-435e-40f0-9c63-1075cd7da982"
-    private val DEVICE_NAME_CHARACTERISTIC_UUID = "95291de2-435e-40f0-9c63-1075cd7da982"
-
-    private val CONTROL_CHARACTERISTIC_UUID = "95291ddd-435e-40f0-9c63-1075cd7da982"
-    private val CCCD_DESCRIPTOR_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+    private val DATA_SERVICE_UUID = UUID.fromString("95291ddc-435e-40f0-9c63-1075cd7da982")
+    private val ECG_CHARACTERISTIC_UUID = UUID.fromString("95291de0-435e-40f0-9c63-1075cd7da982")
+    private val PRESSURE_CHARACTERISTIC_UUID = UUID.fromString("95291ddf-435e-40f0-9c63-1075cd7da982")
+    private val DEVICE_NAME_CHARACTERISTIC_UUID = UUID.fromString("95291de2-435e-40f0-9c63-1075cd7da982")
+    private val CONTROL_CHARACTERISTIC_UUID = UUID.fromString("95291ddd-435e-40f0-9c63-1075cd7da982")
+    private val CCCD_DESCRIPTOR_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     private val CONTROL_START_CMD = byteArrayOf(0x01, 0x03)
     private val CONTROL_STOP_ALL_CMD = byteArrayOf(0x01, 0x00)
-
-    private val notificationQueue = LinkedList<BluetoothGattCharacteristic>()
 
     private var latestDeviceName: String? = null
     private var latestDeviceMac: String? = null
     private var latestEcg: EcgResult? = null
     private var latestPressure: PressureResult? = null
-
 
     override val data: MutableSharedFlow<Resource<IngaDataResult>> = MutableSharedFlow()
 
@@ -73,8 +63,9 @@ class IngaBleReceiveManger @Inject constructor(
     private var ecgStartRetryJob: Job? = null
     private var disconnectTimeoutJob: Job? = null
 
-    private val opQueue = ArrayDeque<BleOperation>()
-    @Volatile private var isProcessingOps = false
+    // Operation queue (single peripheral)
+    private val opQueue: ArrayDeque<GattOperation> = ArrayDeque()
+    @Volatile private var pendingOp: GattOperation? = null
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -94,6 +85,7 @@ class IngaBleReceiveManger @Inject constructor(
     private val MAXIMUM_CONNECTION_ATTEMPTS = 5
 
     private val gattCallback = object : BluetoothGattCallback() {
+
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             Log.d(TAG, "onConnectionStateChange status=$status newState=$newState")
             if (status == BluetoothGatt.GATT_SUCCESS) {
@@ -131,49 +123,73 @@ class IngaBleReceiveManger @Inject constructor(
             }
             gatt.services.forEach { svc ->
                 Log.d(TAG, "Service ${svc.uuid}")
-                svc.characteristics.forEach { ch ->
-                    ch.descriptors.forEach { d -> Log.d(TAG, "    Desc ${d.uuid}") }
-                }
             }
             scope.launch { data.emit(Resource.Loading(message="Adjusting MTU space...")) }
-            gatt.requestMtu(517)
+            enqueue(GattOperation.MtuRequest(517))
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             Log.d(TAG, "onMtuChanged status=$status mtu=$mtu")
+            if (pendingOp is GattOperation.MtuRequest) completePending()
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 scope.launch { data.emit(Resource.Error("MTU request failed: $status")) }
                 return
             }
-            notificationQueue.clear()
-            findCharacteristic(DATA_SERVICE_UUID, ECG_CHARACTERISTIC_UUID)?.let { notificationQueue.add(it) }
-            findCharacteristic(DATA_SERVICE_UUID, PRESSURE_CHARACTERISTIC_UUID)?.let { notificationQueue.add(it) }
-            enableNextNotification()
-        }
-
-        // Helper to enable notification for next characteristic
-        private fun enableNextNotification() {
-            if (notificationQueue.isNotEmpty()) {
-                enableNotifications(notificationQueue.peek())
-            }
+            // Queue notification enabling + device name read + start command
+            enqueue(
+                GattOperation.EnableNotifications(
+                    DATA_SERVICE_UUID,
+                    ECG_CHARACTERISTIC_UUID,
+                    CCCD_DESCRIPTOR_UUID
+                )
+            )
+            enqueue(
+                GattOperation.EnableNotifications(
+                    DATA_SERVICE_UUID,
+                    PRESSURE_CHARACTERISTIC_UUID,
+                    CCCD_DESCRIPTOR_UUID
+                )
+            )
+            enqueue(
+                GattOperation.ReadCharacteristic(
+                    DATA_SERVICE_UUID,
+                    DEVICE_NAME_CHARACTERISTIC_UUID
+                )
+            )
+            enqueue(
+                GattOperation.WriteCharacteristic(
+                    DATA_SERVICE_UUID,
+                    CONTROL_CHARACTERISTIC_UUID,
+                    CONTROL_START_CMD,
+                    preferNoResponse = true
+                )
+            )
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             Log.d(TAG, "onDescriptorWrite uuid=${descriptor.uuid} status=$status")
-            if (descriptor.uuid == UUID.fromString(CCCD_DESCRIPTOR_UUID)) {
-                notificationQueue.poll()
-                enableNextNotification()
-                if (notificationQueue.isEmpty() && status == BluetoothGatt.GATT_SUCCESS) {
-                    scope.launch { data.emit(Resource.Success(IngaDataResult(null, null, null, ConnectionState.Connected))) }
-                    // After fully enabling notifications, read device name
-                    readDeviceName()
-                    scope.launch {
-                        delay(150L)
-                        sendEcgAndPressureStartCommand()
-                        scheduleEcgStartRetry()
-                    }
-                } else if (status != BluetoothGatt.GATT_SUCCESS) {
+            val op = pendingOp
+            if (op is GattOperation.EnableNotifications &&
+                descriptor.uuid == CCCD_DESCRIPTOR_UUID &&
+                descriptor.characteristic.uuid == op.characteristicUuid
+            ) {
+                completePending()
+                if (status != BluetoothGatt.GATT_SUCCESS) {
                     scope.launch { data.emit(Resource.Error("Enable notification failed: $status")) }
+                } else {
+                    scope.launch {
+                        // Emit connected after notifications ready (first completion)
+                        data.emit(
+                            Resource.Success(
+                                IngaDataResult(
+                                    device = currentDevice(),
+                                    ecg = latestEcg,
+                                    pressureResult = latestPressure,
+                                    connectionState = ConnectionState.Connected
+                                )
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -183,14 +199,20 @@ class IngaBleReceiveManger @Inject constructor(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (characteristic.uuid.toString() == DEVICE_NAME_CHARACTERISTIC_UUID && status == BluetoothGatt.GATT_SUCCESS) {
-                val name = characteristic.value?.toString(Charsets.UTF_8) ?: ""
-                val deviceId = gatt.device.address
+            val op = pendingOp
+            if (op is GattOperation.ReadCharacteristic &&
+                characteristic.uuid == op.characteristicUuid
+            ) {
+                completePending()
+            }
+            if (characteristic.uuid == DEVICE_NAME_CHARACTERISTIC_UUID && status == BluetoothGatt.GATT_SUCCESS) {
+                latestDeviceName = characteristic.value?.toString(Charsets.UTF_8) ?: ""
+                latestDeviceMac = gatt.device.address
                 scope.launch {
                     data.emit(
                         Resource.Success(
                             IngaDataResult(
-                                device = IngaDevice(name, deviceId),
+                                device = currentDevice(),
                                 ecg = latestEcg,
                                 pressureResult = latestPressure,
                                 connectionState = ConnectionState.Connected
@@ -202,28 +224,22 @@ class IngaBleReceiveManger @Inject constructor(
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            Log.d(TAG, "onCharacteristicWrite uuid=${characteristic.uuid} status=$status")
-            when (characteristic.uuid.toString()) {
-                CONTROL_CHARACTERISTIC_UUID -> {
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        Log.d(TAG, "Control command acknowledged")
-                    } else {
-                        Log.w(TAG, "Control command failed status=$status")
-                    }
-                }
-                DEVICE_NAME_CHARACTERISTIC_UUID -> {
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        Log.d(TAG, "Device name write success, confirming with read")
-                        readDeviceName()
-                    } else {
-                        Log.w(TAG, "Device name write failed status=$status")
-                    }
-                }
+            val op = pendingOp
+            if (op is GattOperation.WriteCharacteristic &&
+                characteristic.uuid == op.characteristicUuid &&
+                characteristic.writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            ) {
+                completePending()
+            }
+            if (characteristic.uuid == CONTROL_CHARACTERISTIC_UUID && status == BluetoothGatt.GATT_SUCCESS &&
+                op is GattOperation.WriteCharacteristic && op.payload.contentEquals(CONTROL_START_CMD)
+            ) {
+                scheduleEcgStartRetry()
             }
         }
 
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            when (characteristic.uuid.toString()) {
+            when (characteristic.uuid) {
                 ECG_CHARACTERISTIC_UUID -> {
                     ecgStartRetryJob?.cancel()
                     latestEcg = EcgPacketParser.parse(characteristic.value)
@@ -236,9 +252,7 @@ class IngaBleReceiveManger @Inject constructor(
                 data.emit(
                     Resource.Success(
                         IngaDataResult(
-                            device = if (latestDeviceName != null && latestDeviceMac != null)
-                                IngaDevice(latestDeviceName!!, latestDeviceMac!!)
-                            else null,
+                            device = currentDevice(),
                             ecg = latestEcg,
                             pressureResult = latestPressure,
                             connectionState = ConnectionState.Connected
@@ -247,49 +261,60 @@ class IngaBleReceiveManger @Inject constructor(
                 )
             }
         }
-
     }
+
+    private fun currentDevice(): IngaDevice? =
+        if (latestDeviceName != null && latestDeviceMac != null)
+            IngaDevice(latestDeviceName!!, latestDeviceMac!!)
+        else null
 
     private fun scheduleEcgStartRetry() {
         ecgStartRetryJob?.cancel()
         ecgStartRetryJob = scope.launch {
             delay(3000L)
             Log.d(TAG, "No ECG yet, resending start command")
-            sendEcgAndPressureStartCommand()
+            enqueue(
+                GattOperation.WriteCharacteristic(
+                    DATA_SERVICE_UUID,
+                    CONTROL_CHARACTERISTIC_UUID,
+                    CONTROL_START_CMD,
+                    preferNoResponse = true
+                )
+            )
         }
     }
 
-    private fun enableNotifications(characteristic: BluetoothGattCharacteristic) {
-        val props = characteristic.properties
-        val cccdUuid = UUID.fromString(CCCD_DESCRIPTOR_UUID)
-        if (gatt?.setCharacteristicNotification(characteristic, true) != true) {
-            Log.w(TAG, "setCharacteristicNotification failed")
-            return
-        }
-        val cccd = characteristic.getDescriptor(cccdUuid)
-        if (cccd == null) {
-            Log.w(TAG, "CCCD missing on characteristic")
-            return
-        }
-        val enableValue = when {
-            (props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 ->
-                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE.also { Log.d(TAG, "Using INDICATE") }
-            (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ->
-                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE.also { Log.d(TAG, "Using NOTIFY") }
-            else -> {
-                Log.w(TAG, "Characteristic lacks NOTIFY/INDICATE")
-                return
-            }
-        }
-        cccd.value = enableValue
-        val ok = gatt?.writeDescriptor(cccd) ?: false
-        Log.d(TAG, "CCCD write enqueued=$ok value=${enableValue.joinToString { String.format("%02X", it) }}")
+    // Queue helpers
+    @Synchronized
+    private fun enqueue(op: GattOperation) {
+        opQueue.addLast(op)
+        if (pendingOp == null) processNext()
     }
 
-    private fun findCharacteristic(serviceUUID: String, characteristicUUID: String): BluetoothGattCharacteristic? {
-        return gatt
-            ?.getService(UUID.fromString(serviceUUID))
-            ?.getCharacteristic(UUID.fromString(characteristicUUID))
+    @Synchronized
+    private fun processNext() {
+        if (pendingOp != null) return
+        val g = gatt ?: run {
+            opQueue.clear()
+            return
+        }
+        val next = opQueue.removeFirstOrNull() ?: return
+        pendingOp = next
+        val async = next.execute(g)
+        if (!async) {
+            // Completed synchronously
+            completePending()
+        }
+    }
+
+    @Synchronized
+    private fun completePending() {
+        pendingOp = null
+        processNext()
+    }
+
+    private fun findCharacteristic(serviceUUID: UUID, characteristicUUID: UUID): BluetoothGattCharacteristic? {
+        return gatt?.getService(serviceUUID)?.getCharacteristic(characteristicUUID)
     }
 
     override fun startReceiving() {
@@ -315,6 +340,21 @@ class IngaBleReceiveManger @Inject constructor(
         scope.launch { safeDisconnect(closeGatt = true, forceCloseTimeoutMs = 750L, alwaysForceCloseDelayMs = 500L) }
     }
 
+    override fun readDeviceName() {
+        enqueue(GattOperation.ReadCharacteristic(DATA_SERVICE_UUID, DEVICE_NAME_CHARACTERISTIC_UUID))
+    }
+
+    override fun writeDeviceName(newName: String) {
+        enqueue(
+            GattOperation.WriteCharacteristic(
+                DATA_SERVICE_UUID,
+                DEVICE_NAME_CHARACTERISTIC_UUID,
+                newName.toByteArray(),
+                preferNoResponse = false
+            )
+        )
+    }
+
     private suspend fun safeDisconnect(
         closeGatt: Boolean = false,
         forceCloseTimeoutMs: Long = 0L,
@@ -324,30 +364,16 @@ class IngaBleReceiveManger @Inject constructor(
         val g = gatt ?: return
         scope.launch { data.emit(Resource.Loading(message = "Disconnecting...")) }
         try {
-            // Stop measurements (write with response for reliability)
-            sendControlCommand(CONTROL_STOP_ALL_CMD, preferNoResponse = false)
-
-            // Disable notifications
-            try {
-                val cccdUuid = UUID.fromString(CCCD_DESCRIPTOR_UUID)
-                g.services?.forEach { svc ->
-                    svc.characteristics.forEach { ch ->
-                        val hasNotify = (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
-                        val hasIndicate = (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
-                        if (hasNotify || hasIndicate) {
-                            g.setCharacteristicNotification(ch, false)
-                            ch.getDescriptor(cccdUuid)?.let { d ->
-                                d.value = BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
-                                g.writeDescriptor(d)
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
+            enqueue(
+                GattOperation.WriteCharacteristic(
+                    DATA_SERVICE_UUID,
+                    CONTROL_CHARACTERISTIC_UUID,
+                    CONTROL_STOP_ALL_CMD,
+                    preferNoResponse = false
+                )
+            )
             delay(200)
             g.disconnect()
-
-            // Disconnect timeout (if requested)
             if (forceCloseTimeoutMs > 0) {
                 disconnectTimeoutJob?.cancel()
                 disconnectTimeoutJob = scope.launch {
@@ -359,8 +385,6 @@ class IngaBleReceiveManger @Inject constructor(
                     }
                 }
             }
-
-            // Always force close after a short grace if specified
             if (alwaysForceCloseDelayMs > 0) {
                 scope.launch {
                     delay(alwaysForceCloseDelayMs)
@@ -384,80 +408,9 @@ class IngaBleReceiveManger @Inject constructor(
         }
     }
 
-    private fun sendControlCommand(payload: ByteArray, preferNoResponse: Boolean = true) {
-        val ctrl = findCharacteristic(DATA_SERVICE_UUID, CONTROL_CHARACTERISTIC_UUID)
-        if (ctrl == null) {
-            Log.w(TAG, "Control characteristic not found for payload ${payload.joinToString { String.format("%02X", it) }}")
-            return
-        }
-        ctrl.value = payload
-        ctrl.writeType = if (preferNoResponse &&
-            (ctrl.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-        ) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-
-        val enqueued = gatt?.writeCharacteristic(ctrl) ?: false
-        Log.d(TAG, "Control write enqueued=$enqueued value=${payload.joinToString { String.format("%02X", it) }} writeType=${ctrl.writeType}")
-        if (!enqueued && ctrl.writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) {
-            ctrl.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            val retry = gatt?.writeCharacteristic(ctrl) ?: false
-            Log.d(TAG, "Control fallback write enqueued=$retry")
-        }
-    }
-
-    private fun sendEcgAndPressureStartCommand() {
-        sendControlCommand(CONTROL_START_CMD, preferNoResponse = true)
-    }
-
-
-    private fun enqueue(op: BleOperation) {
-        opQueue.addLast(op)
-        if (!isProcessingOps) processNext()
-    }
-
-    private fun processNext() {
-        if (isProcessingOps) return
-        if (gatt == null) {
-            opQueue.clear()
-            return
-        }
-        val next = opQueue.removeFirstOrNull() ?: return
-        isProcessingOps = true
-        val ok = next.execute(gatt!!)
-        if (!ok) {
-            // Fail fast: mark processing false and continue to next
-            isProcessingOps = false
-            processNext()
-        }
-    }
-
-    // Call this from completion callbacks:
-    private fun onGattOpComplete() {
-        isProcessingOps = false
-        processNext()
-    }
-
-    override fun readDeviceName() {
-        val char = findCharacteristic(DATA_SERVICE_UUID, DEVICE_NAME_CHARACTERISTIC_UUID)
-        if (char != null) {
-            gatt?.readCharacteristic(char)
-        } else {
-            Log.w(TAG, "Device name characteristic not found")
-        }
-    }
-
-    override fun writeDeviceName(newName: String) {
-        val char = findCharacteristic(DATA_SERVICE_UUID, DEVICE_NAME_CHARACTERISTIC_UUID)
-        if (char != null) {
-            char.value = newName.toByteArray()
-            char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            gatt?.writeCharacteristic(char)
-        } else {
-            Log.w(TAG, "Device name characteristic not found")
-        }
-    }
-
     private fun cleanup() {
+        opQueue.clear()
+        pendingOp = null
         gatt?.close()
         gatt = null
     }

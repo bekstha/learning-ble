@@ -4,5 +4,5 @@ data class IngaDataResult(
     val device: IngaDevice?,
     val ecg: EcgResult?,
     val pressureResult: PressureResult?,
-    val connectionState: ConnectionState
+    val connectionState: ConnectionState,
 )
