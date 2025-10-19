@@ -1,6 +1,10 @@
 package com.example.learning_ble.presentation
 
 import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -41,12 +46,30 @@ fun DeviceDetailScreen(
     onBluetoothStateChanged: () -> Unit,
     ingaDataViewModel: IngaDataViewModel = hiltViewModel()
 ) {
-    SystemBroadcastReceiver(systemAction = BluetoothAdapter.ACTION_STATE_CHANGED) { bluetoothState ->
-        val action = bluetoothState?.action ?: return@SystemBroadcastReceiver
-        if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
-            onBluetoothStateChanged()
+
+    val context = LocalContext.current
+    DisposableEffect(Unit) {
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                    ingaDataViewModel.closeConnection()
+                    onBluetoothStateChanged()
+                }
+            }
+        }
+        context.registerReceiver(receiver, filter)
+        onDispose {
+            try { context.unregisterReceiver(receiver) } catch (_: IllegalArgumentException) {}
         }
     }
+
+    LaunchedEffect(Unit) {
+        ingaDataViewModel.initializeConnection()
+    }
+
 
     val permissionState =
         rememberMultiplePermissionsState(permissions = PermissionUtils.permissions)
@@ -169,6 +192,14 @@ fun DeviceDetailScreen(
                         // MAC address display
                         Text(
                             text = "MAC: ${ingaDataViewModel.deviceMacAddress ?: "Unknown"}",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Battery charging?: ${ingaDataViewModel.deviceStatus?.chargerState ?: "Unknown"}",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Battery percent: ${ingaDataViewModel.batteryPercent ?: "Unknown"}",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         if (ingaDataViewModel.ecgData == null) {

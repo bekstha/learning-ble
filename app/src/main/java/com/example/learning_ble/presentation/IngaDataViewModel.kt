@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.learning_ble.data.ConnectionState
+import com.example.learning_ble.data.DeviceStatus
 import com.example.learning_ble.data.EcgResult
 import com.example.learning_ble.data.IngaReceiveManager
 import com.example.learning_ble.data.PressureResult
@@ -31,6 +32,10 @@ class IngaDataViewModel @Inject constructor(
         private set
     var deviceMacAddress by mutableStateOf<String?>(null)
         private set
+    var deviceStatus by mutableStateOf<DeviceStatus?>(null)
+        private set
+    var batteryPercent by mutableStateOf<Int?>(null)
+        private set
 
     private var collectJob: Job? = null
 
@@ -49,7 +54,8 @@ class IngaDataViewModel @Inject constructor(
                         pressureData = result.data.pressureResult
                         deviceName = result.data.device?.name ?: deviceName
                         deviceMacAddress = result.data.device?.macAddress ?: deviceMacAddress
-
+                        deviceStatus = result.data.deviceStatus
+                        batteryPercent = result.data.batteryPercent
                     }
                     is Resource.Error -> {
                         errorMessage = result.errorMessage
@@ -66,6 +72,8 @@ class IngaDataViewModel @Inject constructor(
     }
 
     fun disconnect() = ingaReceiverManager.disconnect()
+
+    fun closeConnection() = ingaReceiverManager.closeConnection()
 
     fun reconnect() = ingaReceiverManager.reconnect()
 
